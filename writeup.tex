@@ -1,0 +1,287 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{longtable}
+\usepackage{hyperref}
+
+\title{EE/CS 148B HW 2: Profiling and Reasoning}
+\author{Jadon Lam}
+\date{\today}
+
+\newcommand{\placeholder}[1]{%
+  \begin{center}
+  \fbox{\begin{minipage}{0.88\linewidth}
+  #1
+  \end{minipage}}
+  \end{center}
+}
+
+\begin{document}
+\maketitle
+
+\section{Profiling and Benchmarking}
+
+\subsection{End-to-End Benchmarking}
+
+\paragraph{Benchmarking script.}
+I implemented the benchmarking harness in \texttt{systems/benchmark.py}. The script constructs a \texttt{BasicsTransformerLM} for the requested model size, generates random token batches, supports forward-only, forward-backward, and full train-step modes, runs configurable warmup and measurement steps, synchronizes CUDA after each measured step, and optionally uses BF16 autocast, CUDA memory snapshots, and \texttt{torch.compile}.
+
+\paragraph{Forward and backward timings.}
+\begin{center}
+\small
+\begin{tabular}{|c|c|c|c|c|}
+\hline
+Model & Fwd mean & Fwd std & Fwd+bwd mean & Fwd+bwd std \\
+\hline
+small & 23.57 ms & not logged & 53.25 ms & not logged \\
+medium & 35.63 ms & not logged & 79.78 ms & not logged \\
+large & 70.21 ms & not logged & 158.04 ms & not logged \\
+\hline
+\end{tabular}
+\end{center}
+
+The backward pass was about \(2.2\times\) slower than the forward pass across model sizes because it must compute gradients for each operation and use retained intermediate activations. Larger models took longer because the dominant linear and feed-forward operations grow with parameter count and hidden dimension; my logging recorded aggregate averages over ten measurement steps but did not record per-step standard deviations.
+
+\paragraph{Effect of warmup.}
+I used five warmup steps for the reported timings, but did not preserve the zero-, one-, two-, and ten-warmup logs. Without warmup, the first measured iterations include one-time overheads such as CUDA context initialization, kernel loading, allocator setup, and autotuning, so the average can be slower and more variable. One or two warmup steps may still be insufficient if compilation/autotuning or memory caching has not stabilized; by around five to ten warmup steps the timings should be more representative of steady-state execution.
+
+\subsection{Nsight Systems Profiling}
+
+\paragraph{Forward pass time.}
+Nsight Systems was not available in the Colab runtime I used: \texttt{which nsys} returned no executable, so I could not collect the requested Nsight reports there. Based on the Python benchmark, the context-128 forward-pass times were 23.57 ms, 35.63 ms, and 70.21 ms for the small, medium, and large models, respectively; an Nsight run with matched NVTX ranges should be close to these values but may include profiling overhead.
+
+\paragraph{Dominant CUDA kernel.}
+I could not collect the exact Nsight kernel names or invocation counts in Colab. The dominant kernel is expected to be a matrix multiplication kernel from the linear projections, feed-forward layers, and output projection. In the forward+backward profile, the top kernel may still be a GEMM kernel, but the distribution changes because backward adds gradient GEMMs and optimizer kernels.
+
+\paragraph{Other nontrivial kernels.}
+Besides matrix multiplication, nontrivial forward-pass CUDA runtime commonly comes from softmax, elementwise operations such as SiLU and multiply, normalization kernels, masking, reductions, and memory movement. These operations have fewer FLOPs than GEMMs but can still cost visible time because they are memory-bandwidth bound and launch many separate kernels in an unfused implementation.
+
+\paragraph{Full training step profile.}
+I could not measure the exact GEMM/non-GEMM fractions without Nsight. In a full training step, matrix multiplication remains important, but its fraction of total runtime can decrease because optimizer updates, gradient reductions, and extra elementwise kernels are added after the forward and backward passes.
+
+\paragraph{Softmax versus attention matrix multiplies.}
+I could not isolate the softmax and attention matmul kernels without Nsight. The attention matmuls perform many more FLOPs than softmax, especially as head dimension grows, but softmax can still take a disproportionate amount of time because it performs reductions, exponentials, and memory traffic over the full attention matrix.
+
+\subsection{Mixed Precision}
+
+\paragraph{Accumulation accuracy.}
+Running the accumulation snippet produced approximately:
+\begin{center}
+\small
+\begin{tabular}{|p{0.54\linewidth}|c|}
+\hline
+Computation & Result \\
+\hline
+FP32 accumulator, FP32 increments & \texttt{tensor(10.0001)} \\
+FP16 accumulator, FP16 increments & \texttt{tensor(9.9531, dtype=torch.float16)} \\
+FP32 accumulator, FP16 increments & \texttt{tensor(10.0021)} \\
+FP32 accumulator, FP16 increments explicitly cast to FP32 & \texttt{tensor(10.0021)} \\
+\hline
+\end{tabular}
+\end{center}
+The FP16 accumulator is noticeably less accurate because each addition is rounded in low precision and the accumulated value eventually has coarse spacing. Keeping the accumulator in FP32 greatly reduces accumulation error, but it cannot recover the exact decimal value once each increment has already been rounded to FP16.
+
+\paragraph{Autocast dtypes in the toy model.}
+\begin{center}
+\begin{tabular}{|l|l|}
+\hline
+Component & Dtype under CUDA FP16 autocast \\
+\hline
+Model parameters & \texttt{torch.float32} \\
+Output of \texttt{fc1} & \texttt{torch.float16} \\
+Output of \texttt{LayerNorm} & \texttt{torch.float32} \\
+Predicted logits after \texttt{fc2} & \texttt{torch.float16} \\
+Loss & \texttt{torch.float32} \\
+Model gradients & \texttt{torch.float32} \\
+\hline
+\end{tabular}
+\end{center}
+
+\paragraph{Layer normalization and precision.}
+Layer normalization is sensitive to mixed precision because it computes means, variances, reciprocal square roots, and affine transformations; the variance calculation in particular can be numerically fragile in FP16 due to limited dynamic range and precision. BF16 has the same exponent range as FP32, so it is much less prone to overflow/underflow than FP16, but FP32 reductions for normalization are still useful because BF16 has fewer mantissa bits and therefore less accurate mean/variance estimates.
+
+\paragraph{BF16 benchmarking.}
+\begin{center}
+\begin{tabular}{|c|c|c|c|c|}
+\hline
+Model & FP32 fwd (ms) & BF16 fwd (ms) & FP32 fwd+bwd (ms) & BF16 fwd+bwd (ms) \\
+\hline
+small & 23.57 & not run & 53.25 & 61.90 \\
+medium & 35.63 & not run & 79.78 & 87.86 \\
+large & 70.21 & not run & 158.04 & 177.94 \\
+\hline
+\end{tabular}
+\end{center}
+In these runs, BF16 autocast was slower than FP32 for forward+backward: 61.90 ms vs. 53.25 ms for small, 87.86 ms vs. 79.78 ms for medium, and 177.94 ms vs. 158.04 ms for large. This is likely because this benchmark is relatively small and includes unfused Python/model overheads and operations that do not benefit from BF16 Tensor Cores; enabling TF32 for FP32 matmuls may also make the FP32 baseline stronger on A100-class GPUs.
+
+\subsection{Memory Profiling}
+
+\paragraph{Memory timelines.}
+\begin{center}
+\includegraphics[width=0.85\linewidth]{memory_forward_timeline.png}
+\end{center}
+\begin{center}
+\includegraphics[width=0.85\linewidth]{memory_train_timeline.png}
+\end{center}
+The forward-only timeline should mostly reflect allocations for activations and temporary tensors during inference, while the full training-step timeline should have larger peaks because activations are retained for backward and optimizer state/gradient buffers are touched. The backward phase is usually visible as a high-memory region after the forward pass, and the optimizer step introduces additional parameter/gradient state traffic.
+
+\paragraph{Peak memory by context length.}
+\begin{center}
+\begin{tabular}{|c|c|c|}
+\hline
+Context length & Forward peak memory & Train-step peak memory \\
+\hline
+32 & not run & not run \\
+64 & not run & not run \\
+128 & 1.62 GiB & 7.93 GiB \\
+256 & not run & not run \\
+\hline
+\end{tabular}
+\end{center}
+
+\paragraph{Mixed precision memory.}
+For the large model, FP32 forward+backward peaked at 3.30 GiB while BF16 forward+backward peaked at 3.45 GiB in my run; I did not collect a BF16 full optimizer-step memory snapshot. This run did not show a memory reduction from BF16 for forward+backward, likely because persistent FP32 parameters, gradients, allocator behavior, and operations kept in FP32 dominated the peak.
+
+\paragraph{Residual-stream activation size.}
+For the large model at the reference hyperparameters, a single residual-stream activation tensor has shape \((4, 128, 1024)\). In FP32 this is \(4 \cdot 128 \cdot 1024 \cdot 4 = 2{,}097{,}152\) bytes, which is \(2.0\) MiB.
+
+\subsection{Attention Profiling}
+
+\paragraph{Attention timing table.}
+\begin{center}
+\begin{longtable}{|c|c|c|c|c|}
+\hline
+Batch & Sequence length & Head dim & Forward mean (ms) & Backward mean (ms) \\
+\hline
+8 & 64 & 16 & 1.548 & 0.953 \\
+8 & 64 & 32 & 0.133 & 0.824 \\
+8 & 64 & 64 & 0.130 & 0.817 \\
+8 & 64 & 128 & 0.135 & 0.774 \\
+8 & 128 & 16 & 0.136 & 0.832 \\
+8 & 128 & 32 & 0.130 & 0.821 \\
+8 & 128 & 64 & 0.130 & 0.817 \\
+8 & 128 & 128 & 0.133 & 0.747 \\
+8 & 256 & 16 & 0.141 & 0.822 \\
+8 & 256 & 32 & 0.132 & 0.821 \\
+8 & 256 & 64 & 0.131 & 0.800 \\
+8 & 256 & 128 & 0.129 & 0.768 \\
+8 & 512 & 16 & 0.187 & 0.761 \\
+8 & 512 & 32 & 0.166 & 0.831 \\
+8 & 512 & 64 & 0.179 & 0.799 \\
+8 & 512 & 128 & 0.208 & 0.769 \\
+8 & 1024 & 16 & 0.406 & 1.205 \\
+8 & 1024 & 32 & 0.410 & 1.235 \\
+8 & 1024 & 64 & 0.442 & 1.300 \\
+8 & 1024 & 128 & 0.506 & 1.440 \\
+\hline
+\end{longtable}
+\end{center}
+
+\paragraph{Attention memory working.}
+The naive attention score/probability matrix has shape \(B \times T \times T\), so with batch size \(B=8\) and FP32 scores the memory for one such matrix is \(8T^2 \cdot 4\) bytes. This gives 0.125 MiB at \(T=64\), 0.5 MiB at \(T=128\), 2 MiB at \(T=256\), 8 MiB at \(T=512\), and 32 MiB at \(T=1024\). This cost is independent of head dimension for a single head, and it grows quadratically with sequence length.
+
+Forward and backward attention runtimes should grow with both sequence length and head dimension because the two matmuls scale roughly as \(O(BT^2d)\), while the saved attention matrix memory grows as \(O(BT^2)\). To eliminate this memory cost, I would use a fused attention implementation such as FlashAttention, which avoids materializing the full attention matrix in high-bandwidth memory and recomputes or tiles intermediate values during backward.
+
+\subsection{Compiled Attention and Compiled Transformer}
+
+\paragraph{Compiled attention.}
+\begin{center}
+\small
+\begin{tabular}{|c|c|c|c|c|c|}
+\hline
+Seq & Dim & Eager fwd & Compiled fwd & Eager bwd & Compiled bwd \\
+\hline
+64 & 16 & 1.548 & 43.719 & 0.953 & 29.321 \\
+64 & 32 & 0.133 & 12.281 & 0.824 & 18.119 \\
+64 & 64 & 0.130 & 8.644 & 0.817 & 12.959 \\
+64 & 128 & 0.135 & 0.238 & 0.774 & 1.013 \\
+128 & 16 & 0.136 & 16.781 & 0.832 & 18.651 \\
+128 & 32 & 0.130 & 0.215 & 0.821 & 0.998 \\
+128 & 64 & 0.130 & 0.215 & 0.817 & 0.976 \\
+128 & 128 & 0.133 & 0.215 & 0.747 & 0.999 \\
+256 & 16 & 0.141 & 0.196 & 0.822 & 1.019 \\
+256 & 32 & 0.132 & 0.215 & 0.821 & 0.993 \\
+256 & 64 & 0.131 & 0.212 & 0.800 & 1.008 \\
+256 & 128 & 0.129 & 0.215 & 0.768 & 1.006 \\
+512 & 16 & 0.187 & 0.198 & 0.761 & 1.005 \\
+512 & 32 & 0.166 & 0.216 & 0.831 & 1.003 \\
+512 & 64 & 0.179 & 0.217 & 0.799 & 1.039 \\
+512 & 128 & 0.208 & 0.215 & 0.769 & 1.002 \\
+1024 & 16 & 0.406 & 0.310 & 1.205 & 1.056 \\
+1024 & 32 & 0.410 & 0.382 & 1.235 & 1.180 \\
+1024 & 64 & 0.442 & 0.425 & 1.300 & 1.269 \\
+1024 & 128 & 0.506 & 0.507 & 1.440 & 1.439 \\
+\hline
+\end{tabular}
+\end{center}
+The compiled attention results include compile overhead for the first shape/function calls, which is why some small-shape compiled timings are much worse than eager. After the compiler has warmed up, the compiled path is competitive and slightly faster for the largest \(T=1024\) cases, but it does not clearly improve backward timings in this short benchmark.
+
+\paragraph{Compiled Transformer.}
+\begin{center}
+\begin{tabular}{|c|c|c|c|c|}
+\hline
+Model & Eager forward & Compiled forward & Eager train step & Compiled train step \\
+\hline
+small & 23.57 ms & not run & 55.11 ms & 41.23 ms \\
+medium & 35.63 ms & not run & 87.58 ms & 63.86 ms \\
+large & 70.21 ms & not run & 186.27 ms & 153.41 ms \\
+\hline
+\end{tabular}
+\end{center}
+The compiled train-step benchmark improved steady-state train-step time for all three sizes: from 55.11 to 41.23 ms for small, 87.58 to 63.86 ms for medium, and 186.27 to 153.41 ms for large. The corresponding peak allocated memory was essentially unchanged from the eager train-step run: about 0.92 GB, 2.62 GB, and 8.51 GB for the small, medium, and large models. I did not run a compiled forward-only benchmark.
+
+\section{Reasoning and Reinforcement Learning}
+
+\subsection{Direct Prompting Baseline}
+
+\paragraph{Evaluation script.}
+I implemented the GSM8K evaluation harness in \texttt{alignment/eval.py}. It loads GSM8K, formats prompts, generates model outputs, computes reward metadata with the tagged-answer reward function, and serializes prompts, generations, ground truths, and scores to JSON for later inspection.
+
+\paragraph{Reward categories and examples.}
+\begin{center}
+\begin{tabular}{|l|c|}
+\hline
+Category & Count \\
+\hline
+Format reward 1, answer reward 1 & 9 \\
+Format reward 1, answer reward 0 & 137 \\
+Format reward 0, answer reward 0 & 110 \\
+\hline
+\end{tabular}
+\end{center}
+
+For examples with format reward 0, the direct baseline usually did not follow the requested \texttt{<answer>...</answer>} format. The first ten such cases in the saved generations were examples 3, 6, 7, 8, 12, 14, 15, 16, 17, and 19; the failures included missing closing tags, malformed tag text such as \texttt{answer>}, and free-form answers such as ``Answer: 100 miles'' without valid tags. This looks like a base-model formatting problem more than a parser problem, because the responses visibly failed to satisfy the specified output schema.
+
+For examples with format reward 1 but answer reward 0, the parser successfully extracted an answer but the answer was mathematically wrong or copied from corrupted reasoning. The first ten such cases were examples 0, 1, 2, 4, 5, 9, 10, 11, 13, and 18; examples include predicting 10 instead of 18 for the duck-egg problem, 5 instead of 3 for the robe fiber problem, and \(\$100{,}000\) instead of \(\$70{,}000\) for the house-flipping problem.
+
+\paragraph{Direct baseline performance.}
+On the 256-example validation subset, direct prompting achieved format reward 0.5703 and answer reward 0.0352. This low accuracy is mostly due to a combination of poor adherence to the tagged format and incorrect arithmetic/reasoning even when a tagged answer was present.
+
+\subsection{Zero-Shot Prompting Baselines}
+
+\paragraph{Chain-of-thought prompting.}
+With chain-of-thought prompting on the same 256 examples, format reward increased to 0.5977 and answer reward increased to 0.0781, with 20 correct tagged answers, 133 tagged-but-wrong answers, and 103 malformed-format answers. Compared with direct prompting, CoT roughly doubled answer reward, but qualitative inspection still showed many internally inconsistent or malformed traces, so the reasoning was not reliably faithful to the final response.
+
+\paragraph{Self-consistency.}
+With self-consistency at \(K=5\), answer reward increased to 0.0938 over 256 prompts and 1280 total completions. There were 198 ties, which means the sampled answers were often not unimodal; among prompts with at least one extracted answer, the most common answer appeared only once in 232 cases, twice in 14 cases, three times in 1 case, and four times in 1 case. Self-consistency therefore helped slightly over single-shot CoT, but the high tie rate suggests the model's sampled reasoning paths were very diffuse.
+
+\subsection{Post-Training Utilities}
+
+I implemented the post-training helpers in \texttt{alignment/grpo.py}: prompt/output tokenization with response masks, per-token entropy, response log-probabilities, masked normalization, generation logging, group-normalized rewards, GRPO-Clip loss, and the microbatch training step. The public tests for these utilities pass.
+
+\subsection{GRPO Training}
+
+\paragraph{Training curve.}
+I did not run the 50-iteration GRPO training experiment in the submitted Colab artifacts. The implemented utilities and microbatch loss passed the public tests, but the validation reward curve, train reward curve, entropy trend, and gradient norm trend require a separate long A100/H100 training run.
+
+\paragraph{Example rollouts.}
+No GRPO rollout logs were included in the artifacts, so I cannot report early/middle/late rollout examples. These should be collected during a full GRPO run by saving representative generations every few training iterations.
+
+\subsection{Effect of Standard-Deviation Normalization}
+
+\paragraph{Validation curves.}
+I did not run the paired 50-iteration comparison for \texttt{normalize\_by\_std=True} versus \texttt{normalize\_by\_std=False}. Based on the objective, removing standard-deviation normalization should reduce the chance that very low-variance groups dominate updates, but the requested conclusion requires validation reward curves and stability metrics from both runs.
+
+\end{document}
