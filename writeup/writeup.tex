@@ -1,0 +1,121 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\title{EE/CS 148B HW3: Vision-Language Models}
+\author{Jadon Lam}
+\date{\today}
+
+\newcommand{\maybeinclude}[3]{
+  \IfFileExists{#1}{
+    \begin{figure}[H]
+      \centering
+      \includegraphics[width=0.78\linewidth]{#1}
+      \caption{#2}
+      \label{#3}
+    \end{figure}
+  }{
+    \begin{center}
+      \fbox{\parbox{0.82\linewidth}{Missing figure: \texttt{\detokenize{#1}}. Copy the generated run artifact here before final submission if this plot is required.}}
+    \end{center}
+  }
+}
+
+\begin{document}
+\maketitle
+
+\section{Vision Transformer}
+
+The image encoder uses a strided convolution to partition each image into non-overlapping patches and project each patch into the transformer width. A learned class token is prepended to the patch sequence, learned positional embeddings are added, and the sequence is passed through pre-layer-normalized transformer encoder blocks. The returned image representation is the final normalized class-token embedding, while \texttt{return\_all\_tokens=True} exposes the class token and patch tokens for the VLM experiments.
+
+\section{CLIP Pretraining}
+
+For contrastive pretraining, image embeddings from the ViT and frozen text embeddings are projected into a shared space with two bias-free linear heads. Both projected embeddings are normalized before computing the symmetric InfoNCE objective
+\[
+  \mathcal{L}
+  = \frac{1}{2}\left(
+    \operatorname{CE}(S, y) + \operatorname{CE}(S^\top, y)
+  \right),
+  \quad
+  S = \exp(\tau)\, z_{\mathrm{image}}z_{\mathrm{text}}^\top.
+\]
+The learnable logit scale is clamped to avoid runaway temperature growth.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\toprule
+Run & Best validation accuracy & Final validation accuracy \\
+\midrule
+EuroSAT CLIP & 0.9072 & 0.8998 \\
+\bottomrule
+\end{tabular}
+\caption{CLIP zero-shot validation accuracy from the local run.}
+\end{table}
+
+\maybeinclude{figures/clip_train_loss_curve.png}{CLIP training loss on EuroSAT.}{fig:clip-loss}
+\maybeinclude{figures/clip_val_accuracy_curve.png}{CLIP zero-shot validation accuracy on EuroSAT.}{fig:clip-acc}
+
+\section{LoRA Fine-Tuning}
+
+LoRA wraps each selected linear projection as
+\[
+  h = W x + \frac{\alpha}{r} B A x,
+\]
+where the pretrained base weight \(W\) is frozen, \(A \in \mathbb{R}^{r \times d_{\mathrm{in}}}\) is Kaiming-uniform initialized, and \(B \in \mathbb{R}^{d_{\mathrm{out}} \times r}\) is initialized to zero. I apply LoRA to the query and value projections in each attention head, leaving key projections untouched. This matches the adaptation target used in the original LoRA paper and keeps the number of trainable parameters small.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lccc}
+\toprule
+Method & Rank & Trainable parameters & Accuracy \\
+\midrule
+Linear probe & -- & -- & -- \\
+LoRA & 8 & -- & -- \\
+Full fine-tuning & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{RESISC45 comparison table. Fill the numeric cells from \texttt{runs/resisc\_*/metrics.json} after those runs complete.}
+\end{table}
+
+\maybeinclude{figures/resisc_train_loss_curve.png}{RESISC45 fine-tuning loss.}{fig:resisc-loss}
+\maybeinclude{figures/resisc_test_accuracy_curve.png}{RESISC45 test accuracy.}{fig:resisc-acc}
+
+\section{Vision-Language Model}
+
+The VLM combines the CLIP-pretrained ViT, a two-layer GELU projector, and a causal language model decoder. For the reported run, visual tokens are projected into the decoder embedding dimension and prepended to the text sequence. Labels for visual-token positions are set to \(-100\), so the decoder loss is computed only on answer tokens.
+
+The implemented injection modes are:
+\begin{itemize}
+  \item \texttt{cls}: prepend a single projected class-token visual embedding.
+  \item \texttt{all\_patches}: prepend the projected class token and all patch tokens.
+  \item \texttt{interleaved}: replace a special \texttt{<image>} placeholder with visual embeddings.
+\end{itemize}
+
+For masking, the causal mode lets the decoder use its standard causal mask. The image-bidirectional mode builds a custom additive attention mask that is bidirectional inside the visual block while preserving causal text generation.
+
+\maybeinclude{figures/vlm_train_loss_curve.png}{VLM training loss.}{fig:vlm-loss}
+\maybeinclude{figures/vlm_val_accuracy_curve.png}{CLEVR validation accuracy.}{fig:vlm-acc}
+\maybeinclude{figures/vlm_grad_norm_curve.png}{VLM gradient norm.}{fig:vlm-grad}
+\maybeinclude{figures/vlm_peak_memory_curve.png}{VLM peak memory.}{fig:vlm-memory}
+
+\section{Qualitative Results}
+
+Qualitative examples are written by \texttt{scripts/eval\_vlm.py} to \texttt{runs/vlm\_qualitative/examples.jsonl}. The exact-match summary is written to \texttt{runs/vlm\_qualitative/metrics.json}. Before final submission, copy a few representative correct and incorrect examples into this section if required by the written prompt.
+
+\section{Rotary Position Embeddings}
+
+The 1D RoPE implementation precomputes sine and cosine tables for each token position and rotates adjacent coordinate pairs in query/key space. The 2D extension splits each attention head in half: one half is rotated using the patch \(x\)-coordinate and the other half using the patch \(y\)-coordinate. In both cases, the transformation is norm-preserving and makes dot products depend on relative offsets.
+
+\section{Verification}
+
+The local implementation passes the provided unit tests for ViT, CLIP loss, LoRA, and RoPE. The scripts also write run metrics and plots under \texttt{runs/} for inclusion in the final writeup.
+
+\end{document}
